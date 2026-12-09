@@ -1465,7 +1465,7 @@ impl EditorHandle {
     /// line at a time (`editor_lines`) takes it from the line node holding
     /// `at`, as `text_area` takes its pieces.
     fn baseline_at(&self, at: usize) -> Option<((f32, f32), f32)> {
-        let scene = self.scene.borrow();
+        let scene = self.laid_out_scene();
         let Some(lines) = self.hint.shown_lines() else {
             return scene.text_baseline(self.text, at);
         };
@@ -1481,7 +1481,7 @@ impl EditorHandle {
     pub fn composition_area(&self) -> Option<Rect> {
         let clause = self.hint.clause.get()?;
         let layer = self.hint.composition_layer.get()?;
-        let scene = self.scene.borrow();
+        let scene = self.laid_out_scene();
         if !scene.contains(layer) {
             return None;
         }
@@ -1502,7 +1502,7 @@ impl EditorHandle {
     /// method may still ask, before it hears focus moved).
     pub fn input_method_area(&self) -> Rect {
         self.composition_area().unwrap_or_else(|| {
-            let scene = self.scene.borrow();
+            let scene = self.laid_out_scene();
             if scene.contains(self.caret) {
                 scene.transformed_bounds(self.caret)
             } else {
@@ -1517,7 +1517,7 @@ impl EditorHandle {
     /// lines to ask (a password's). Shapes the text: for an input method
     /// asking where a range is (Windows' `GetTextExt`), not every frame.
     pub fn text_area(&self, range: std::ops::Range<usize>) -> Option<Rect> {
-        let scene = self.scene.borrow();
+        let scene = self.laid_out_scene();
         let Some(lines) = self.hint.shown_lines() else {
             return scene.text_range_area(self.text, range);
         };
@@ -1539,6 +1539,12 @@ impl EditorHandle {
             }
         }
         area
+    }
+    fn laid_out_scene(&self) -> std::cell::Ref<'_, Scene> {
+        if let Ok(mut scene) = self.scene.try_borrow_mut() {
+            scene.prepare_layout();
+        }
+        self.scene.borrow()
     }
     /// The selection as UTF-8 byte offsets into the committed text,
     /// `(anchor, focus)`: equal for a caret, `focus` where the caret is.
@@ -2181,7 +2187,7 @@ impl EditorHandle {
     /// window's points, in order: an atom wrapped across lines has one on
     /// each. Shapes the text: for a pointer over it, not every frame.
     pub fn range_boxes(&self, range: std::ops::Range<usize>) -> Vec<Rect> {
-        let scene = self.scene.borrow();
+        let scene = self.laid_out_scene();
         let Some(lines) = self.hint.shown_lines() else {
             return scene.text_range_rects(self.text, range);
         };
