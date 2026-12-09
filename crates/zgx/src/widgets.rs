@@ -2228,6 +2228,35 @@ impl EditorHandle {
         }
         boxes
     }
+    /// The box line `line` takes, in the window's points, with the room its
+    /// inset gives it (`LineInset`): from the text's left edge to the text
+    /// area's right, wherever it is scrolled to. A view kept over the text
+    /// area shows in a line's room there (a table in the room below a line),
+    /// placed again from `on_drawn`, which hears of each scroll. `None` for
+    /// a text area not laid out a line at a time (one with no highlighter,
+    /// line styler or insets), or past its last line.
+    pub fn line_rect(&self, line: usize) -> Option<Rect> {
+        let scene = self.laid_out_scene();
+        let code = self.hint.code()?;
+        let layout = code.lines.borrow().as_ref()?.last_layout()?;
+        let layer = code
+            .line_layer
+            .get()
+            .filter(|layer| scene.contains(*layer))?;
+        if line >= layout.line_count() {
+            return None;
+        }
+        let at = scene.bounds(layer);
+        let viewport = scene.bounds(scene.parent(layer)?);
+        let x = at.x + self.scroll_offset().0;
+        let rect = Rect::new(
+            x,
+            at.y + layout.top(line),
+            (viewport.x + viewport.width - x).max(0.),
+            layout.height(line),
+        );
+        Some(scene.window_rect(layer, rect))
+    }
     /// The atom drawn under `x`, `y` (the window's points), and its box on
     /// the line there: none between atoms, or past a line's end beside one.
     pub fn atom_at(&self, x: f32, y: f32) -> Option<(crate::text_edit::Atom, Rect)> {
