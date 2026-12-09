@@ -48,6 +48,8 @@ mod editor_edge_caret;
 mod editor_external_edits;
 #[path = "../editor_fence_above.rs"]
 mod editor_fence_above;
+#[path = "../editor_fit_height.rs"]
+mod editor_fit_height;
 #[path = "../editor_focus_snapshot.rs"]
 mod editor_focus_snapshot;
 #[path = "../editor_gap_cursor.rs"]

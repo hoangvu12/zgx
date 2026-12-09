@@ -1897,6 +1897,33 @@ impl View {
             }
         })
     }
+    /// Grow a text area to its text, as CSS's `field-sizing: content`: its
+    /// height is its text's as it wraps at its width, with its padding, so
+    /// it never scrolls down, and follows each edit. It goes over a height
+    /// the view is given. Only multiline editor roots accept this.
+    pub fn fit_text_height(mut self) -> Self {
+        let link: Rc<RefCell<Option<Signal<f32>>>> = Rc::default();
+        let read = link.clone();
+        let mut own = self.reactive_style.take();
+        self.reactive_style = Some(Box::new(move |out: &mut Option<Styles>| {
+            if let Some(f) = own.as_mut() {
+                f(out);
+            }
+            let height = read.borrow().as_ref().map(Signal::get);
+            if let Some(height) = height.filter(|height| *height > 0.) {
+                out.get_or_insert_with(Styles::new)
+                    .merge(&Styles::new().h(height));
+            }
+        }));
+        self.on_mount(move |handle| {
+            let (Some(ui), Some(editor)) = (handle.ui.upgrade(), handle.editor()) else {
+                return;
+            };
+            let height = ui.signal(0_f32);
+            editor.fit_height_to(height.clone());
+            *link.borrow_mut() = Some(height);
+        })
+    }
     /// Styles merged over the view's own, computed in an effect: they change
     /// as what `style` reads does, without mounting again.
     pub fn reactive_style(mut self, mut style: impl FnMut() -> Styles + 'static) -> Self {

@@ -668,6 +668,8 @@ impl<'a> AtomEvent<'a> {
 }
 #[derive(Default)]
 struct CodeHint {
+    fit_height: RefCell<Option<Signal<f32>>>,
+    fit_drawn: Cell<f32>,
     /// Ranges of the text marked with a colour behind them (a search's
     /// matches), by where they start.
     decorations: RefCell<Vec<(std::ops::Range<usize>, Color)>>,
@@ -856,6 +858,9 @@ impl EditorHint {
         let Some(code) = self.code() else {
             return;
         };
+        if let Some(height) = code.fit_height.borrow().as_ref() {
+            height.set(code.fit_drawn.get());
+        }
         if code.groups_drawn.borrow().is_some() {
             self.publish_group_bar(code);
         }
@@ -1933,6 +1938,13 @@ impl EditorHandle {
         self.natural.wrapped.restyle(lines.clone());
         self.natural.unwrapped.restyle(lines);
         self.natural.invalidate_spans();
+        self.refresh();
+    }
+    pub(crate) fn fit_height_to(&self, height: Signal<f32>) {
+        if !self.multiline {
+            return;
+        }
+        *self.hint.code_made().fit_height.borrow_mut() = Some(height);
         self.refresh();
     }
     /// Room around each line of a multiline editor (a note's list item's
@@ -8012,6 +8024,11 @@ impl Ui {
                 (th - inner_height).max(0.),
             );
             draw_scroll_limit.set(limit);
+            if let Some(code) = draw_hint.code()
+                && code.fit_height.borrow().is_some()
+            {
+                code.fit_drawn.set(th + bounds.height - inner_height);
+            }
             if let Some(code) = draw_hint.code()
                 && let Some(bar) = code.scrollbar.borrow().as_ref()
             {
