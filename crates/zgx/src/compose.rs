@@ -550,6 +550,7 @@ type AtomsFollow = Box<dyn FnMut(&mut crate::text_edit::TextEditor) -> Vec<crate
 #[derive(Default)]
 pub(crate) struct CodeOptions {
     highlighter: Option<crate::widgets::SpanHighlighter>,
+    line_styler: Option<crate::widgets::LineStyler>,
     /// `line_insets`: each line's room (`EditorHandle::set_line_insets`).
     line_insets: Option<crate::widgets::LineInsets>,
     /// `line_marks`: each line's marks (`EditorHandle::set_line_marks`).
@@ -2054,10 +2055,23 @@ impl View {
         self.code_mut().highlighter = Some(std::rc::Rc::new(highlighter));
         self
     }
+    /// Style a text area's lines from the app's own model of them, given
+    /// each line's index and text (see [`crate::widgets::LineStyler`]), in
+    /// place of a highlighter: a document editor's headings and runs. After
+    /// a change to the model alone, `EditorHandle::restyle_lines` asks for
+    /// the lines it changed. Only editor roots accept this.
+    pub fn line_styler(
+        mut self,
+        styler: impl Fn(usize, &str) -> crate::widgets::LineSpans + 'static,
+    ) -> Self {
+        self.code_mut().line_styler = Some(std::rc::Rc::new(styler));
+        self
+    }
     /// Room around each line of a text area (a list item's indent, a
     /// heading's space above; `EditorHandle::set_line_insets`), given the
     /// line's index, its text and what the line before left its
-    /// highlighter. It must depend on nothing but its arguments.
+    /// highlighter. It depends on nothing but its arguments, or the app
+    /// names the lines whose room changed (`EditorHandle::restyle_lines`).
     #[doc(hidden)]
     pub fn line_insets(
         mut self,
@@ -2069,7 +2083,8 @@ impl View {
     /// Shapes beside each line of a text area (a list item's number, a
     /// quote's rule, a code block's wash; `EditorHandle::set_line_marks`),
     /// given the line's index, its text and what the line before left its
-    /// highlighter. It must depend on nothing but its arguments.
+    /// highlighter. It depends on nothing but its arguments, or the app
+    /// names the lines whose marks changed (`EditorHandle::restyle_lines`).
     #[doc(hidden)]
     pub fn line_marks(
         mut self,
@@ -7780,6 +7795,7 @@ fn open_element(
         if let Some(code) = rare.as_deref_mut().and_then(|r| r.code.take()) {
             let CodeOptions {
                 highlighter,
+                line_styler,
                 line_insets,
                 line_marks,
                 decorations,
@@ -7804,6 +7820,9 @@ fn open_element(
             }
             if line_marks.is_some() {
                 editor.set_line_marks(line_marks);
+            }
+            if line_styler.is_some() {
+                editor.set_line_styler(line_styler);
             }
             if highlighter.is_some() {
                 editor.set_span_highlighter(highlighter);

@@ -64,6 +64,8 @@ mod editor_input_mode;
 mod editor_layer_scroll;
 #[path = "../editor_line_marks.rs"]
 mod editor_line_marks;
+#[path = "../editor_line_styler.rs"]
+mod editor_line_styler;
 #[path = "../editor_long_documents.rs"]
 mod editor_long_documents;
 #[path = "../editor_model_normalization.rs"]

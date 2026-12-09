@@ -498,6 +498,11 @@ pub type LineSpans = Vec<(Range<usize>, SpanStyle)>;
 /// them: weight and italics (which its lines are shaped with, so carets,
 /// hits and wrapping follow them), strikes and washes behind the text.
 pub type SpanHighlighter = Rc<dyn Fn(&str, u32) -> (LineSpans, u32)>;
+/// Styles line `index` of a text area from the app's own model of its
+/// lines (`View::line_styler`), given its text. Asked for the lines that
+/// show, again for those an edit changes, and for those
+/// `EditorHandle::restyle_lines` names.
+pub type LineStyler = Rc<dyn Fn(usize, &str) -> LineSpans>;
 /// A colouring highlighter as one of spans.
 pub(crate) fn span_highlighter(highlighter: Highlighter) -> SpanHighlighter {
     Rc::new(move |line, before| {
@@ -855,6 +860,8 @@ pub(crate) struct LineCache {
     /// The editor's text revision `last` is of, if it is its committed text.
     last_revision: Cell<Option<u64>>,
     highlighter: RefCell<Option<SpanHighlighter>>,
+    line_styler: RefCell<Option<LineStyler>>,
+    styled_lines: RefCell<Vec<Option<Rc<LineSpans>>>>,
     /// Its atoms' spans and its spans' looks (`RareLines`): one pointer
     /// until it has any.
     rare: RefCell<crate::text_edit::RareBox<RareLines>>,
@@ -1090,6 +1097,7 @@ impl LineCache {
         *tail = None;
         let Some((old, prefix, suffix)) = old else {
             states.clear();
+            self.styled_lines.borrow_mut().clear();
             return;
         };
         let first = new.line_of(prefix);
@@ -1097,6 +1105,16 @@ impl LineCache {
             old.line_of(old.text.len() - suffix),
             new.line_of(new.len() - suffix),
         );
+        let mut styled = self.styled_lines.borrow_mut();
+        if styled.len() > old_last {
+            styled.splice(
+                first..=old_last,
+                std::iter::repeat_n(None, new_last + 1 - first),
+            );
+        } else {
+            styled.truncate(first);
+        }
+        drop(styled);
         // The lines below the edit, as far as their states were known, with
         // what entered the first of them.
         if states.len() > old_last + 1 {
@@ -1395,6 +1413,25 @@ impl LineCache {
         self.states.borrow_mut().clear();
         *self.tail.borrow_mut() = None;
         self.colored.borrow_mut().clear();
+        self.styled_lines.borrow_mut().clear();
+    }
+    pub(crate) fn set_line_styler(&self, styler: Option<LineStyler>) {
+        *self.line_styler.borrow_mut() = styler;
+        self.recolor();
+    }
+    pub(crate) fn restyle(&self, lines: Range<usize>) {
+        let mut styled = self.styled_lines.borrow_mut();
+        let end = lines.end.min(styled.len());
+        for spans in &mut styled[lines.start.min(end)..end] {
+            *spans = None;
+        }
+        drop(styled);
+        if self.has_insets()
+            && let Some(last) = self.last_layout()
+            && !last.remeasure(lines)
+        {
+            self.forget_last();
+        }
     }
     /// Ask the highlighter for the colours of lines shown anew (a theme's):
     /// what lines leave the next, and so the room of those with some, holds.
@@ -1408,6 +1445,7 @@ impl LineCache {
             *self.tail.borrow_mut() = None;
         }
         self.colored.borrow_mut().clear();
+        self.styled_lines.borrow_mut().clear();
     }
     /// Ask the highlighter for every line anew.
     pub(crate) fn rehighlight(&self) {
@@ -1416,6 +1454,7 @@ impl LineCache {
     }
     pub(crate) fn highlighted(&self) -> bool {
         self.highlighter.borrow().is_some()
+            || self.line_styler.borrow().is_some()
             || (self.rare_set.get()
                 && (self.rare.borrow().as_ref())
                     .is_some_and(|rare| rare.atom_spans.is_some() || rare.insets.is_some()))
@@ -1574,7 +1613,9 @@ impl LineCache {
     /// before atoms: a call of its own cost every line drawn.
     #[inline(always)]
     fn highlighted_spans(&self, layout: &LinesLayout, i: usize) -> Option<Rc<LineSpans>> {
-        let highlight = self.highlighter.borrow().clone()?;
+        let Some(highlight) = self.highlighter.borrow().clone() else {
+            return self.line_styled_spans(layout, i);
+        };
         self.states_through(&highlight, layout, i);
         let before = if i == 0 {
             0
@@ -1587,6 +1628,48 @@ impl LineCache {
             self.push_state(&mut states, leaves);
         }
         Some(colors)
+    }
+    #[cold]
+    #[inline(never)]
+    fn line_styled_spans(&self, layout: &LinesLayout, i: usize) -> Option<Rc<LineSpans>> {
+        let styler = self.line_styler.borrow().clone()?;
+        if let Some(Some(spans)) = self.styled_lines.borrow().get(i) {
+            return Some(spans.clone());
+        }
+        let text = layout.line_text(i);
+        let spans = Rc::new(self.settled(&text, styler(i, &text)));
+        let mut styled = self.styled_lines.borrow_mut();
+        if styled.len() <= i {
+            styled.resize(i + 1, None);
+        }
+        styled[i] = Some(spans.clone());
+        Some(spans)
+    }
+    fn settled(&self, text: &str, mut spans: LineSpans) -> LineSpans {
+        spans.retain_mut(|(range, _)| {
+            range.end = range.end.min(text.len());
+            range.start < range.end
+                && text.is_char_boundary(range.start)
+                && text.is_char_boundary(range.end)
+        });
+        spans.sort_by_key(|(range, _)| range.start);
+        if !self.shapes.get() && spans.iter().any(|(_, style)| style.shapes()) {
+            self.shapes.set(true);
+            self.restyled.set(true);
+        }
+        if !self.tall.get() && spans.iter().any(|(_, style)| style.text.is_some()) {
+            self.tall.set(true);
+            self.restyled.set(true);
+        }
+        if self.tall.get()
+            && !self.chips.get()
+            && spans
+                .iter()
+                .any(|(_, style)| style.chip_background().is_some())
+        {
+            self.chips.set(true);
+        }
+        spans
     }
     /// `text` highlighted after a line that left `before` (from the cache
     /// if it is there; no borrow is held while the highlighter runs).
@@ -1603,32 +1686,8 @@ impl LineCache {
             hit.used = tick;
             return (hit.colors.clone(), hit.leaves);
         }
-        let (mut colors, leaves) = highlight(text, before);
-        // Within the line, in order, on character boundaries.
-        colors.retain_mut(|(range, _)| {
-            range.end = range.end.min(text.len());
-            range.start < range.end
-                && text.is_char_boundary(range.start)
-                && text.is_char_boundary(range.end)
-        });
-        colors.sort_by_key(|(range, _)| range.start);
-        if !self.shapes.get() && colors.iter().any(|(_, style)| style.shapes()) {
-            self.shapes.set(true);
-            self.restyled.set(true);
-        }
-        if !self.tall.get() && colors.iter().any(|(_, style)| style.text.is_some()) {
-            self.tall.set(true);
-            self.restyled.set(true);
-        }
-        if self.tall.get()
-            && !self.chips.get()
-            && colors
-                .iter()
-                .any(|(_, style)| style.chip_background().is_some())
-        {
-            self.chips.set(true);
-        }
-        let colors = Rc::new(colors);
+        let (colors, leaves) = highlight(text, before);
+        let colors = Rc::new(self.settled(text, colors));
         let mut colored = self.colored.borrow_mut();
         if colored.len() >= SHAPED_LINES * 4 {
             let mut uses: Vec<u64> = colored.values().map(|c| c.used).collect();
@@ -2145,6 +2204,26 @@ impl LinesLayout {
         }
         drop(old_groups);
         self.measured(each, groups);
+    }
+    #[cold]
+    #[inline(never)]
+    fn remeasure(&self, lines: Range<usize>) -> bool {
+        let Some(heights) = &self.heights else {
+            return true;
+        };
+        let width = self.wrap.unwrap_or(f32::INFINITY);
+        let grouped = self.groups.borrow();
+        let was_grouped = |i: usize| {
+            (grouped.as_ref()).is_some_and(|g| g.each.get(i).is_some_and(|l| l.group.is_some()))
+        };
+        for i in lines.start..lines.end.min(self.line_count()) {
+            let (height, group) = self.measure(i, width);
+            if group.group.is_some() || was_grouped(i) {
+                return false;
+            }
+            heights.borrow_mut().set(i, height);
+        }
+        true
     }
     /// Its lines' heights `each`, and groups `groups` (as far as any is in
     /// one; none: no line is).

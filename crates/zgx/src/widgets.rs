@@ -20,7 +20,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub use crate::editor_lines::{
     GroupFrame, Highlighter, LineColors, LineInset, LineInsets, LineMark, LineMarks, LineSpans,
-    SpanHighlighter, SpanStyle, SpanText,
+    LineStyler, SpanHighlighter, SpanStyle, SpanText,
 };
 
 /// What had keyboard focus, and a text field's selection there, when it
@@ -1907,6 +1907,31 @@ impl EditorHandle {
         self.hint.line_cache().set_highlighter(highlighter.clone());
         self.natural.wrapped.set_highlighter(highlighter.clone());
         self.natural.unwrapped.set_highlighter(highlighter);
+        self.natural.invalidate_spans();
+        self.refresh();
+    }
+    /// Style a multiline editor's lines with `styler`, from the app's own
+    /// model of them (see [`LineStyler`]), in place of a highlighter. `None`:
+    /// none.
+    pub fn set_line_styler(&self, styler: Option<LineStyler>) {
+        if !self.multiline {
+            return;
+        }
+        self.hint.line_cache().set_line_styler(styler.clone());
+        self.natural.wrapped.set_line_styler(styler.clone());
+        self.natural.unwrapped.set_line_styler(styler);
+        self.natural.invalidate_spans();
+        self.refresh();
+    }
+    /// Ask the line styler (`set_line_styler`) for lines `lines` (by index)
+    /// anew, and their insets and marks: the app's model of them changed
+    /// where their text did not (a paragraph made a heading). An edit asks
+    /// for the lines it changes itself; the lines around them keep their
+    /// styles.
+    pub fn restyle_lines(&self, lines: std::ops::Range<usize>) {
+        self.hint.line_cache().restyle(lines.clone());
+        self.natural.wrapped.restyle(lines.clone());
+        self.natural.unwrapped.restyle(lines);
         self.natural.invalidate_spans();
         self.refresh();
     }
