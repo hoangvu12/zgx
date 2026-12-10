@@ -15333,6 +15333,12 @@ impl GpuRenderer {
     ) -> Result<u64, GpuError> {
         let mut found = raster(&mut self.canvases)?;
         self.retire_node_image(node, found.id);
+        if let Some((id, at, part)) = self.canvases.take_patch(node)
+            && id == found.id
+            && self.patch_texture(id, at, &part)
+        {
+            stats.image_uploads += 1;
+        }
         if !self.images.contains_key(&found.id) {
             if found.pixels.is_none() {
                 self.canvases.forget(node);
@@ -15340,10 +15346,46 @@ impl GpuRenderer {
             }
             let pixels = found.pixels.expect("fresh raster");
             self.upload_image(&pixels)?;
+            self.rekey_image(pixels.id(), found.id);
             stats.image_uploads += 1;
         }
         self.canvases.uploaded(node);
         Ok(found.id)
+    }
+    fn patch_texture(&mut self, id: u64, at: [u32; 2], part: &zgx::image::ImageData) -> bool {
+        let Some((_, _, Some(texture), (0, 0))) = self.images.get(&id) else {
+            return false;
+        };
+        let texture = texture.clone();
+        if at[0] + part.width() > texture.width() || at[1] + part.height() > texture.height() {
+            return false;
+        }
+        let mut pixels = part.pixels().to_vec();
+        if !part.is_premultiplied() {
+            premultiply(&mut pixels);
+        }
+        self.release_atlas_cells();
+        self.write_texels(
+            &texture,
+            (at[0], at[1], part.width(), part.height()),
+            &mut pixels,
+        );
+        self.image_drawn.insert(id, self.image_frame);
+        true
+    }
+    fn rekey_image(&mut self, from: u64, to: u64) {
+        if from == to {
+            return;
+        }
+        if let Some(entry) = self.images.remove(&from) {
+            self.images.insert(to, entry);
+        }
+        if let Some(holders) = self.image_holders.remove(&from) {
+            self.image_holders.insert(to, holders);
+        }
+        if let Some(drawn) = self.image_drawn.remove(&from) {
+            self.image_drawn.insert(to, drawn);
+        }
     }
     /// `ensure_image` for `image` drawn as what `node` shows, counted while
     /// it shows it (`drew_image`). Out of line: the frame's draw loop calls

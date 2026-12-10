@@ -23,6 +23,62 @@ impl Point {
         Self { x, y }
     }
 }
+/// What `commands` paint within (x0, y0, x1, y1, in their points): their
+/// fills and strokes' reach, a curve's by its control points, images by
+/// their box and shadows by their spread and blur. `None` for nothing.
+pub fn commands_bounds(commands: &[Draw]) -> Option<[f32; 4]> {
+    let mut out: Option<[f32; 4]> = None;
+    // A path's points, painted `reach` around and moved by `(dx, dy)`.
+    let mut within = |path: &Path, reach: f32, (dx, dy): (f32, f32)| {
+        let reach = if reach.is_finite() { reach.max(0.) } else { 0. };
+        for segment in path.segments() {
+            let points: &[Point] = match segment {
+                Segment::Move(p) | Segment::Line(p) => std::slice::from_ref(p),
+                Segment::Quadratic(a, b) => &[*a, *b],
+                Segment::Cubic(a, b, c) => &[*a, *b, *c],
+                Segment::Close => &[],
+            };
+            for p in points {
+                let (x, y) = (p.x + dx, p.y + dy);
+                if !x.is_finite() || !y.is_finite() {
+                    continue;
+                }
+                let [x0, y0, x1, y1] = out.get_or_insert([x, y, x, y]);
+                *x0 = x0.min(x - reach);
+                *y0 = y0.min(y - reach);
+                *x1 = x1.max(x + reach);
+                *y1 = y1.max(y + reach);
+            }
+        }
+    };
+    for command in commands {
+        match command {
+            Draw::Fill { path, .. } => within(path, 0., (0., 0.)),
+            // A miter juts out at most its limit times half the width; a
+            // square cap, half the width's diagonal.
+            Draw::Stroke { path, style, .. } => within(
+                path,
+                style.width / 2. * style.miter_limit.max(std::f32::consts::SQRT_2),
+                (0., 0.),
+            ),
+            Draw::Image { rect, .. } => within(&Path::rectangle(*rect), 0., (0., 0.)),
+            // Grown by its spread and blurred three sigmas out.
+            Draw::Shadow {
+                path,
+                offset,
+                blur,
+                spread,
+                ..
+            } => within(
+                path,
+                spread.max(0.) + blur.max(0.) * 3.,
+                (offset.x, offset.y),
+            ),
+            Draw::Clip { .. } | Draw::Restore => {}
+        }
+    }
+    out
+}
 /// One step of a path.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Segment {
@@ -1012,6 +1068,69 @@ impl Canvas {
     /// The commands, in order.
     pub fn commands(&self) -> &[Draw] {
         &self.commands
+    }
+    /// What its commands paint differently from `before`'s, as bounds in
+    /// its points (x0, y0, x1, y1, see [`commands_bounds`]): the commands
+    /// between those they share at the start and at the end, both
+    /// drawings', widened to whole clips. `Some(None)` when they paint the
+    /// same; `None` when the commands can't tell (their texts differ, or a
+    /// clip around those that changed is never closed).
+    pub fn changed_from(&self, before: &Canvas) -> Option<Option<[f32; 4]>> {
+        if self.text != before.text
+            || self.order != before.order
+            || self.raster_text != before.raster_text
+        {
+            return None;
+        }
+        let (now, was) = (&self.commands[..], &before.commands[..]);
+        let mut start = now.iter().zip(was).take_while(|(a, b)| a == b).count();
+        let mut end = now[start..]
+            .iter()
+            .rev()
+            .zip(was[start..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let depth = |command: &Draw| match command {
+            Draw::Clip { .. } => 1,
+            Draw::Restore => -1,
+            _ => 0,
+        };
+        let deepest_restore = |commands: &[Draw]| {
+            commands
+                .iter()
+                .scan(0_i32, |open, command| {
+                    *open += depth(command);
+                    Some(*open)
+                })
+                .min()
+                .unwrap_or(0)
+                .min(0)
+        };
+        let mut unopened = -deepest_restore(&now[start..now.len() - end])
+            .min(deepest_restore(&was[start..was.len() - end]));
+        while unopened > 0 {
+            start = start.checked_sub(1)?;
+            unopened -= depth(&now[start]);
+        }
+        let left_open = |commands: &[Draw]| commands.iter().map(depth).sum::<i32>();
+        let mut unclosed = left_open(&now[start..now.len() - end]);
+        if unclosed != left_open(&was[start..was.len() - end]) {
+            return None;
+        }
+        while unclosed > 0 {
+            end = end.checked_sub(1)?;
+            unclosed += depth(&now[now.len() - end - 1]);
+        }
+        let changed = [&now[start..now.len() - end], &was[start..was.len() - end]];
+        Some(match changed.map(commands_bounds) {
+            [Some(a), Some(b)] => Some([
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]),
+            [a, b] => a.or(b),
+        })
     }
     /// Add a line of text, over what was drawn before it and under what is
     /// drawn after, cut by the clips open now (see [`Canvas::layers`] and

@@ -546,6 +546,9 @@ fn a_canvas_view_places_its_drawing_without_drawing_it_again() {
 /// A board larger than a 200 by 120 box, of curves, ellipses, a gradient
 /// and a clip.
 fn board() -> Arc<Canvas> {
+    Arc::new(board_drawing())
+}
+fn board_drawing() -> Canvas {
     let mut board = Canvas::new();
     board.fill(
         Path::rectangle(Rect::new(0., 0., 400., 300.)),
@@ -591,7 +594,7 @@ fn board() -> Arc<Canvas> {
         );
     }
     board.restore();
-    Arc::new(board)
+    board
 }
 /// A board larger than its box, of curves, an ellipse, a gradient and a
 /// clip: panned, its raster moves with no rasterizing, or rasterizes what
@@ -695,6 +698,67 @@ fn a_panned_canvas_moves_its_raster_and_looks_as_drawn_under_the_view() {
     let zoomed = at(-40., -20., 2.);
     assert_eq!(show(&mut gpu, zoomed).canvas_rasterizations, 1);
     assert_eq!(differ(&gpu.readback().unwrap(), &drawn(zoomed)), (0, 0));
+}
+
+#[test]
+fn a_panned_canvas_changed_in_part_repaints_that_part_and_looks_as_drawn_whole() {
+    use zgx::scene::CanvasView;
+    let marked = |mark: Color| {
+        let mut canvas = board_drawing();
+        canvas.fill(Path::ellipse(Rect::new(100., 60., 12., 8.)).unwrap(), mark);
+        Arc::new(canvas)
+    };
+    let view = CanvasView {
+        x: -10.,
+        y: -6.,
+        scale: 1.5,
+    };
+    let mut scene = Scene::new(200., 120.);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    let node = scene.append(
+        scene.root(),
+        NodeKind::Canvas(marked(Color(255, 0, 0, 255))),
+        Style {
+            width: Some(200.),
+            height: Some(120.),
+            ..Default::default()
+        },
+    );
+    scene.set_canvas_view(node, Some(view));
+    let mut gpu = GpuRenderer::new(300, 180).unwrap();
+    gpu.set_scale_factor(1.5);
+    let report = scene.flush();
+    gpu.render(&scene, &report.damage).unwrap();
+    for mark in [Color(0, 0, 255, 255), Color(0, 160, 0, 255)] {
+        let canvas = marked(mark);
+        scene.set_kind(node, NodeKind::Canvas(canvas.clone()));
+        let report = scene.flush();
+        let damaged: f32 = report.damage.iter().map(|r| r.width * r.height).sum();
+        assert!(damaged < 400., "{:?}", report.damage);
+        let stats = gpu.render(&scene, &report.damage).unwrap();
+        assert_eq!(stats.canvas_rasterizations, 1);
+        let shown = gpu.readback().unwrap();
+        let drawn = zgx_gpu::canvas::rasterize_viewed(&canvas, view, 200., 120., 1.5).unwrap();
+        let drawn = drawn.pixels();
+        let off = (0..300 * 180)
+            .filter(|i| (0..3).any(|c| shown[i * 4 + c].abs_diff(drawn[i * 4 + c]) > 2))
+            .count();
+        let most = (0..300 * 180 * 4)
+            .filter(|i| i % 4 != 3)
+            .map(|i| shown[i].abs_diff(drawn[i]))
+            .max()
+            .unwrap();
+        assert!(
+            off < 300 * 180 / 100 && most < 80,
+            "{off} pixels, by {most}"
+        );
+        let (x, y) = (
+            (view.x + 106. * view.scale) * 1.5,
+            (view.y + 64. * view.scale) * 1.5,
+        );
+        let at = (y as usize * 300 + x as usize) * 4;
+        assert_eq!(shown[at..at + 3], [mark.0, mark.1, mark.2]);
+    }
 }
 
 /// A board of screens, each an `each` item's part (clipped to its rounded

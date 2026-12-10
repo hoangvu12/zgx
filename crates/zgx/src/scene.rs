@@ -221,6 +221,7 @@ fn edges_rect(e: [f32; 4]) -> Rect {
 const SEARCHED_CHILDREN: usize = 64;
 /// The side of a damage grid cell, in viewport units.
 const DAMAGE_CELL: f32 = 8.;
+const ANTIALIAS_REACH: f32 = 1.;
 /// The most words a damage grid takes (512 KiB: a viewport 32,768 points a
 /// side); past it damage joins into one rectangle instead.
 const DAMAGE_GRID_WORDS: usize = 1 << 16;
@@ -8308,7 +8309,17 @@ impl Scene {
         #[cfg(target_os = "macos")]
         let layout_unchanged = layout_unchanged
             || matches!((&self.node(id).kind,&kind),(NodeKind::NativeSurface(old),NodeKind::NativeSurface(new)) if (old.width(),old.height())==(new.width(),new.height()) || (self.node(id).style.width.is_some() && self.node(id).style.height.is_some()));
-        self.damage_subtree(id);
+        let changed = match (&self.node(id).kind, &kind) {
+            (NodeKind::Canvas(old), NodeKind::Canvas(new)) if self.children(id).is_empty() => {
+                new.changed_from(old)
+            }
+            _ => None,
+        };
+        let damaged_in_place =
+            changed.is_some_and(|changed| self.damage_canvas_change(id, changed));
+        if !damaged_in_place {
+            self.damage_subtree(id);
+        }
         if matches!((&self.node(id).kind, &kind), (NodeKind::Image(old), NodeKind::Image(new))
             if old.transform() != new.transform())
         {
@@ -8322,10 +8333,38 @@ impl Scene {
         let node = self.node_mut(id);
         node.kind = kind;
         node.boxed &= !HIT_INSIDE;
-        self.invalidate(id, if colour { PAINT | PAINT_ONLY } else { PAINT });
+        if damaged_in_place {
+            self.invalidate(id, PAINTED);
+            self.node_mut(id).dirty |= CHANGED;
+        } else {
+            self.invalidate(id, if colour { PAINT | PAINT_ONLY } else { PAINT });
+        }
         if !layout_unchanged {
             self.invalidate_layout(id);
         }
+    }
+    fn damage_canvas_change(&mut self, id: NodeId, changed: Option<[f32; 4]>) -> bool {
+        if self.transformed + self.filtered.get() > 0 || self.paints_past_clip(id) {
+            return false;
+        }
+        let Some([x0, y0, x1, y1]) = changed else {
+            return true;
+        };
+        if self.damage_is_full() || !self.shown(id) {
+            return true;
+        }
+        let view = self.canvas_view(id);
+        let (bounds, _, clip) = self.world(id);
+        let at = |x: f32, y: f32| {
+            (
+                bounds.x + view.x + x * view.scale,
+                bounds.y + view.y + y * view.scale,
+            )
+        };
+        let ((left, top), (right, bottom)) = (at(x0, y0), at(x1, y1));
+        let changed = Rect::new(left, top, right - left, bottom - top).expand(ANTIALIAS_REACH);
+        self.damage_within(changed.intersection(bounds), clip);
+        true
     }
     /// `set_kind` for a text node becoming another text (a canvas's line,
     /// `CanvasLabels::show`), damaged under its parent's `context`, which a

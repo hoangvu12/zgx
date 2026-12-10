@@ -32,6 +32,7 @@ struct Entry {
     used: u64,
     /// Where it lies, if drawn to be panned (`CanvasCache::get_panned`).
     panned: Option<Panned>,
+    drawn: Option<Arc<Canvas>>,
     /// How long it took to make on the frame: a change to a drawing slower
     /// than a frame waits is made off it (`get_panned`).
     took: std::time::Duration,
@@ -557,60 +558,6 @@ fn intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
 fn painted_bounds(canvas: &Canvas) -> Option<[f32; 4]> {
     commands_bounds(canvas.commands())
 }
-/// What `commands` paint within, as `painted_bounds`.
-fn commands_bounds(commands: &[Draw]) -> Option<[f32; 4]> {
-    let mut out: Option<[f32; 4]> = None;
-    // A path's points, painted `reach` around and moved by `(dx, dy)`.
-    let mut within = |path: &Path, reach: f32, (dx, dy): (f32, f32)| {
-        let reach = if reach.is_finite() { reach.max(0.) } else { 0. };
-        for segment in path.segments() {
-            let points: &[Point] = match segment {
-                Segment::Move(p) | Segment::Line(p) => std::slice::from_ref(p),
-                Segment::Quadratic(a, b) => &[*a, *b],
-                Segment::Cubic(a, b, c) => &[*a, *b, *c],
-                Segment::Close => &[],
-            };
-            for p in points {
-                let (x, y) = (p.x + dx, p.y + dy);
-                if !x.is_finite() || !y.is_finite() {
-                    continue;
-                }
-                let [x0, y0, x1, y1] = out.get_or_insert([x, y, x, y]);
-                *x0 = x0.min(x - reach);
-                *y0 = y0.min(y - reach);
-                *x1 = x1.max(x + reach);
-                *y1 = y1.max(y + reach);
-            }
-        }
-    };
-    for command in commands {
-        match command {
-            Draw::Fill { path, .. } => within(path, 0., (0., 0.)),
-            // A miter juts out at most its limit times half the width; a
-            // square cap, half the width's diagonal.
-            Draw::Stroke { path, style, .. } => within(
-                path,
-                style.width / 2. * style.miter_limit.max(std::f32::consts::SQRT_2),
-                (0., 0.),
-            ),
-            Draw::Image { rect, .. } => within(&Path::rectangle(*rect), 0., (0., 0.)),
-            // Grown by its spread and blurred three sigmas out.
-            Draw::Shadow {
-                path,
-                offset,
-                blur,
-                spread,
-                ..
-            } => within(
-                path,
-                spread.max(0.) + blur.max(0.) * 3.,
-                (offset.x, offset.y),
-            ),
-            Draw::Clip { .. } | Draw::Restore => {}
-        }
-    }
-    out
-}
 /// The first region of `canvas` drawn under `view` for a box of `size`
 /// device pixels at `scale`: what of it shows, as a raster of the box drew,
 /// and what it paints within (both in the box's device pixels).
@@ -826,6 +773,7 @@ pub struct CanvasCache {
     entries: HashMap<NodeId, Entry>,
     /// Rasters for new zooms being made off the frame, by node.
     zooms: HashMap<NodeId, Zoom>,
+    patches: HashMap<NodeId, (u64, [u32; 2], ImageData)>,
     /// Panned and zoomed canvases' backdrops, by node.
     backdrops: HashMap<NodeId, Backdrop>,
     bytes: usize,
@@ -855,6 +803,7 @@ impl CanvasCache {
     /// Forget the rasters of nodes that are gone or no longer draw one.
     pub fn retain(&mut self, scene: &Scene) {
         self.entries.retain(|id, _| draws_raster(scene, *id));
+        self.patches.retain(|id, _| draws_raster(scene, *id));
         self.zooms.retain(|id, _| draws_raster(scene, *id));
         self.backdrops.retain(|id, _| draws_raster(scene, *id));
         if !self.pyramids.is_empty() {
@@ -881,6 +830,7 @@ impl CanvasCache {
     /// Forget the rasters of nodes `keep` says no to.
     pub fn retain_nodes(&mut self, keep: impl Fn(NodeId) -> bool) {
         self.entries.retain(|id, _| keep(*id));
+        self.patches.retain(|id, _| keep(*id));
         if !(self.zooms.is_empty() && self.backdrops.is_empty()) {
             self.zooms.retain(|id, _| keep(*id));
             self.backdrops.retain(|id, _| keep(*id));
@@ -915,6 +865,7 @@ impl CanvasCache {
         if let Some(entry) = self.entries.remove(&node) {
             self.bytes -= entry.bytes;
         }
+        self.patches.remove(&node);
     }
     /// `forget` of a panned or zoomed canvas: its zoom, backdrop and tiles.
     #[cold]
@@ -1181,6 +1132,11 @@ impl CanvasCache {
             }
             return Ok(shown);
         }
+        if kept.is_none()
+            && let Some(patched) = self.patch(node, canvas, view, (width, height, scale), size)?
+        {
+            return Ok(patched);
+        }
         // A change to a drawing slow to rasterize (its raster took longer
         // than a frame waits): its raster made off the frame, the frame
         // waiting a little for it, the one before shown meanwhile (the host
@@ -1421,6 +1377,86 @@ impl CanvasCache {
             cancel,
         });
     }
+    fn patch(
+        &mut self,
+        node: NodeId,
+        canvas: &Arc<Canvas>,
+        view: zgx::scene::CanvasView,
+        (width, height, scale): (f32, f32, f32),
+        size: [i32; 2],
+    ) -> Result<Option<(Raster, Placement)>, GpuError> {
+        let Some(entry) = self
+            .entries
+            .get(&node)
+            .filter(|_| !self.patches.contains_key(&node))
+        else {
+            return Ok(None);
+        };
+        let (Some(panned), Some(old), Some(pixels)) =
+            (entry.panned, entry.drawn.clone(), entry.pixels.clone())
+        else {
+            return Ok(None);
+        };
+        if (entry.width, entry.height, entry.scale) != (width, height, scale) || entry.view != view
+        {
+            return Ok(None);
+        }
+        let Some(changed) = canvas.changed_from(&old) else {
+            return Ok(None);
+        };
+        let now = panned_region(canvas, view, size, scale, text_bounds(canvas, &self.text));
+        if now.region != panned.region {
+            return Ok(None);
+        }
+        let region = panned.region;
+        let part = intersect(device_bounds(changed, view, scale), region);
+        if area(part) * 2 > area(region) {
+            return Ok(None);
+        }
+        let mut out = pixels.pixels().to_vec();
+        let drawn = (!is_empty(part))
+            .then(|| rasterize_region(canvas, view, scale, part, None, &self.text))
+            .transpose()?;
+        if let Some(drawn) = &drawn {
+            let (stride, len) = (pixels.width() as usize * 4, drawn.width() as usize * 4);
+            for (row, from) in drawn.pixels().chunks_exact(len).enumerate() {
+                let at = (part[1] - region[1]) as usize + row;
+                let start = at * stride + (part[0] - region[0]) as usize * 4;
+                out[start..start + len].copy_from_slice(from);
+            }
+        }
+        let image = Arc::new(
+            ImageData::new(pixels.width(), pixels.height(), out).map_err(|e| GpuError(e.into()))?,
+        );
+        let entry = self.entries.get_mut(&node).expect("found above");
+        entry.canvas = Arc::downgrade(canvas);
+        entry.drawn = Some(canvas.clone());
+        entry.pixels = Some(image.clone());
+        entry.panned = Some(now);
+        entry.used = self.clock;
+        if let Some(drawn) = drawn {
+            let at = [(part[0] - region[0]) as u32, (part[1] - region[1]) as u32];
+            self.patches.insert(node, (entry.id, at, drawn));
+            self.rasterizations += 1;
+        }
+        let raster = Raster {
+            id: entry.id,
+            pixels: Some(image),
+        };
+        let placement = now
+            .place([0, 0], size, width, height, scale)
+            .expect("drawn where it shows");
+        Ok(Some((raster, placement)))
+    }
+    /// What changed of `node`'s raster since its texture was written, if
+    /// only part did (`patch`): the image id its texture is keyed by,
+    /// where the part goes in it, and the part's pixels.
+    pub fn take_patch(&mut self, node: NodeId) -> Option<(u64, [u32; 2], ImageData)> {
+        if self.patches.is_empty() {
+            return None;
+        }
+        self.patches.remove(&node)
+    }
     /// Keep `image`, `canvas` rasterized for `node`, within the budget.
     fn store(
         &mut self,
@@ -1433,6 +1469,7 @@ impl CanvasCache {
     ) -> Raster {
         // (How long the node's raster took, until measured again.)
         let mut took = std::time::Duration::ZERO;
+        self.patches.remove(&node);
         if let Some(old) = self.entries.remove(&node) {
             self.bytes -= old.bytes;
             took = old.took;
@@ -1458,6 +1495,7 @@ impl CanvasCache {
                 pixels: Some(image.clone()),
                 bytes,
                 used: self.clock,
+                drawn: panned.map(|_| canvas.clone()),
                 panned,
                 took,
             },

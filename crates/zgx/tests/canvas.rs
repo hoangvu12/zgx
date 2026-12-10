@@ -123,6 +123,50 @@ fn a_canvas_moved_after_its_lines_changed_places_the_lines_it_has() {
     }
 }
 
+#[test]
+fn a_canvas_change_damages_what_changed_alone() {
+    let mut ui = Ui::new(400., 400.);
+    let (shade, clipped) = (ui.signal(rgb(0xff0000)), ui.signal(false));
+    ui.mount(
+        canvas({
+            let (shade, clipped) = (shade.clone(), clipped.clone());
+            move |(w, h)| {
+                let mut canvas = Canvas::new();
+                canvas.fill(Path::rectangle(Rect::new(0., 0., w, h)), rgb(0xffffff));
+                for x in [300., 340.] {
+                    let cell = Rect::new(x, 300., 20., 20.);
+                    canvas.clip(Path::rectangle(cell), FillRule::Winding);
+                    canvas.fill(Path::rectangle(cell), shade.get());
+                    canvas.restore();
+                }
+                if clipped.get() {
+                    canvas.clip(Path::rectangle(Rect::new(0., 0., w, h)), FillRule::Winding);
+                }
+                canvas
+            }
+        })
+        .w_full()
+        .h_full(),
+    );
+    frame(&mut ui);
+    shade.set(rgb(0x00ff00));
+    let damage = frame(&mut ui).damage;
+    assert!(!damage.is_empty());
+    let around = Rect::new(298., 298., 64., 24.);
+    assert!(
+        damage.iter().all(|rect| around.union(*rect) == around),
+        "{damage:?} beyond {around:?}"
+    );
+    clipped.set(true);
+    let damage = frame(&mut ui).damage;
+    assert!(
+        damage
+            .iter()
+            .any(|rect| rect.width >= 400. && rect.height >= 400.),
+        "a clip left open repaints the canvas: {damage:?}"
+    );
+}
+
 fn frame(ui: &mut Ui) -> zgx::scene::FrameReport {
     ui.prepare_frame();
     ui.scene.borrow_mut().flush()
