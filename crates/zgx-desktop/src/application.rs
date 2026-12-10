@@ -6124,8 +6124,7 @@ impl Host {
         event: winit::event::KeyEvent,
         to_page: bool,
     ) -> Result<(), Box<dyn Error>> {
-        let key = map_key(&event.logical_key)
-            .map(|key| shortcut_key(key, event.physical_key, self.modifiers));
+        let key = key_of(&event.logical_key, event.physical_key, self.modifiers);
         // A page whose box has focus has keys before zgx does, but for
         // those the app reserves; those it leaves alone come back.
         #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
@@ -9233,7 +9232,7 @@ pub(crate) fn shortcut_of(
     event: &winit::event::KeyEvent,
     modifiers: zgx::input::Modifiers,
 ) -> Option<Key> {
-    map_key(&event.logical_key).map(|key| shortcut_key(key, event.physical_key, modifiers))
+    key_of(&event.logical_key, event.physical_key, modifiers)
 }
 /// A shortcut's key on a layout of other letters (Russian, Greek, Hebrew,
 /// Arabic…): with Ctrl or Cmd held (and not Alt, which with Ctrl is
@@ -9247,8 +9246,11 @@ fn shortcut_key(key: Key, physical: PhysicalKey, modifiers: zgx::input::Modifier
     if !(modifiers.control || modifiers.meta) || modifiers.alt || character.is_ascii() {
         return key;
     }
+    us_key(physical).unwrap_or(key)
+}
+fn us_key(physical: PhysicalKey) -> Option<Key> {
     let PhysicalKey::Code(code) = physical else {
-        return key;
+        return None;
     };
     let us = match code {
         KeyCode::KeyA => "a",
@@ -9298,9 +9300,9 @@ fn shortcut_key(key: Key, physical: PhysicalKey, modifiers: zgx::input::Modifier
         KeyCode::Comma => ",",
         KeyCode::Period => ".",
         KeyCode::Slash => "/",
-        _ => return key,
+        _ => return None,
     };
-    Key::Character(us.into())
+    Some(Key::Character(us.into()))
 }
 /// The physical key, as the DOM's `KeyboardEvent.code`.
 fn key_code(key: PhysicalKey) -> Option<std::rc::Rc<str>> {
@@ -9309,6 +9311,17 @@ fn key_code(key: PhysicalKey) -> Option<std::rc::Rc<str>> {
         PhysicalKey::Code(KeyCode::SuperRight) => Some("MetaRight".into()),
         PhysicalKey::Code(code) => Some(format!("{code:?}").into()),
         PhysicalKey::Unidentified(_) => None,
+    }
+}
+/// Windows sends AltGr as Ctrl+Alt, and on a layout with nothing on that
+/// key (as on US keys) the logical key arrives `Unidentified`.
+fn key_of(logical: &WKey, physical: PhysicalKey, modifiers: zgx::input::Modifiers) -> Option<Key> {
+    match map_key(logical) {
+        Some(key) => Some(shortcut_key(key, physical, modifiers)),
+        None if matches!(logical, WKey::Unidentified(_)) && modifiers.control && modifiers.alt => {
+            us_key(physical)
+        }
+        None => None,
     }
 }
 fn map_key(key: &WKey) -> Option<Key> {
@@ -10970,6 +10983,32 @@ mod tests {
             shortcut_key(Key::Enter, code(KeyCode::Enter), ctrl),
             Key::Enter
         );
+    }
+    #[test]
+    fn ctrl_alt_on_a_key_that_types_nothing_is_a_shortcut() {
+        use winit::keyboard::NativeKey;
+        use zgx::input::Modifiers;
+        let ctrl_alt = Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let us_ctrl_alt_1 = WKey::Unidentified(NativeKey::Windows(0x31));
+        let digit_1 = PhysicalKey::Code(KeyCode::Digit1);
+        assert_eq!(
+            key_of(&us_ctrl_alt_1, digit_1, ctrl_alt),
+            Some(Key::Character("1".into()))
+        );
+        let german_altgr_q = WKey::Character("@".into());
+        assert_eq!(
+            key_of(&german_altgr_q, PhysicalKey::Code(KeyCode::KeyQ), ctrl_alt),
+            Some(Key::Character("@".into()))
+        );
+        let ctrl_only = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(key_of(&us_ctrl_alt_1, digit_1, ctrl_only), None);
     }
     #[test]
     fn content_scale_is_the_displays_exactly_at_100_percent() {
