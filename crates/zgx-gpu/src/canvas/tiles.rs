@@ -42,6 +42,8 @@ const TEXTURE_FRAMES: u8 = 8;
 /// shows (made on the tile threads): a small change shows at once, a large
 /// one over the next frames, its old tiles shown meanwhile.
 pub(super) const CHANGE_WAIT: Duration = Duration::from_millis(8);
+const MOST_TILES_MADE_ON_FRAME: usize = 8;
+const ON_FRAME_TILES_WAIT: Duration = Duration::from_millis(250);
 type View = zgx::scene::CanvasView;
 /// A tile: its level's zoom (bits), column and row.
 type Key = (u32, i32, i32);
@@ -676,13 +678,20 @@ impl CanvasCache {
             p.bytes = 0;
         } else if redrawn {
             p.cancel_all();
-            differs = changed_region(&p.drawing, canvas, &self.text);
+            differs = changed_region(&p.drawing, canvas, &self.text)
+                .or_else(|| canvas.changed_from(&p.drawing));
             // (Where it paints the same, only texts in layers joined past
             // their most may differ: remade too, but not waited for.)
             if differs != Some(None) {
+                let reach_without_text = differs
+                    .flatten()
+                    .filter(|_| canvas.texts().is_empty() && p.drawing.texts().is_empty());
                 for level in &mut p.levels {
-                    for tile in level.tiles.values_mut() {
-                        tile.stale = true;
+                    let hit = reach_without_text.map(|r| device_bounds(Some(r), level.view, scale));
+                    for (cell, tile) in &mut level.tiles {
+                        if hit.is_none_or(|hit| !is_empty(intersect(region(*cell), hit))) {
+                            tile.stale = true;
+                        }
                     }
                 }
             }
@@ -795,6 +804,7 @@ impl CanvasCache {
             .clone();
         // Tiles to make: those that show, then a ring about them.
         let mut wanted: Vec<Arc<Task>> = Vec::new();
+        let mut make_on_frame = false;
         if let Some(at) = current {
             let bits = view.scale.to_bits();
             let level = &p.levels[at];
@@ -877,9 +887,22 @@ impl CanvasCache {
             // A change: those that show where it is, made on the tile
             // threads, the frame waiting a little for them (those not made
             // by then land later, the old tiles shown meanwhile).
+            make_on_frame = redrawn && !wait && hot > 0 && hot <= MOST_TILES_MADE_ON_FRAME;
             if redrawn && !wait && hot > 0 {
-                let deadline = Instant::now() + CHANGE_WAIT;
                 let now_wanted = &wanted[..hot];
+                if make_on_frame {
+                    for task in now_wanted {
+                        if task.claim() {
+                            task.make(&self.text);
+                        }
+                    }
+                }
+                let deadline = Instant::now()
+                    + if make_on_frame {
+                        ON_FRAME_TILES_WAIT
+                    } else {
+                        CHANGE_WAIT
+                    };
                 let mut held = p.landed.made.lock().unwrap_or_else(|p| p.into_inner());
                 while !now_wanted.iter().all(|t| t.done.load(Ordering::Acquire)) {
                     let left = deadline.saturating_duration_since(Instant::now());
@@ -945,7 +968,7 @@ impl CanvasCache {
         // but all to wait for or at another scale (it shows at once, as a
         // raster's does).
         let mut fresh = 0;
-        let most = match wait || rescaled {
+        let most = match wait || rescaled || make_on_frame {
             true => usize::MAX,
             false => self.tile_uploads(frame),
         };

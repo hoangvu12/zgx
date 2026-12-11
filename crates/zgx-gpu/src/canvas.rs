@@ -1397,25 +1397,35 @@ impl CanvasCache {
         else {
             return Ok(None);
         };
-        if (entry.width, entry.height, entry.scale) != (width, height, scale) || entry.view != view
+        if (entry.width, entry.height, entry.scale) != (width, height, scale)
+            || entry.view.scale != view.scale
         {
             return Ok(None);
         }
+        let drawn_under = entry.view;
         let Some(changed) = canvas.changed_from(&old) else {
             return Ok(None);
         };
-        let now = panned_region(canvas, view, size, scale, text_bounds(canvas, &self.text));
-        if now.region != panned.region {
+        let now = Panned {
+            painted: panned_region(canvas, drawn_under, size, scale, text_bounds(canvas, &self.text))
+                .painted,
+            ..panned
+        };
+        let shift = [
+            whole((view.x - drawn_under.x) * scale),
+            whole((view.y - drawn_under.y) * scale),
+        ];
+        let Some(placement) = now.place(shift, size, width, height, scale) else {
             return Ok(None);
-        }
+        };
         let region = panned.region;
-        let part = intersect(device_bounds(changed, view, scale), region);
+        let part = intersect(device_bounds(changed, drawn_under, scale), region);
         if area(part) * 2 > area(region) {
             return Ok(None);
         }
         let mut out = pixels.pixels().to_vec();
         let drawn = (!is_empty(part))
-            .then(|| rasterize_region(canvas, view, scale, part, None, &self.text))
+            .then(|| rasterize_region(canvas, drawn_under, scale, part, None, &self.text))
             .transpose()?;
         if let Some(drawn) = &drawn {
             let (stride, len) = (pixels.width() as usize * 4, drawn.width() as usize * 4);
@@ -1443,9 +1453,6 @@ impl CanvasCache {
             id: entry.id,
             pixels: Some(image),
         };
-        let placement = now
-            .place([0, 0], size, width, height, scale)
-            .expect("drawn where it shows");
         Ok(Some((raster, placement)))
     }
     /// What changed of `node`'s raster since its texture was written, if

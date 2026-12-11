@@ -761,6 +761,112 @@ fn a_panned_canvas_changed_in_part_repaints_that_part_and_looks_as_drawn_whole()
     }
 }
 
+#[test]
+fn a_canvas_changed_after_a_pan_repaints_only_the_change_and_looks_as_drawn_whole() {
+    use zgx::scene::CanvasView;
+    use zgx_gpu::canvas::CanvasCache;
+    let marked = |mark: Color| {
+        let mut canvas = Canvas::new();
+        canvas.fill(Path::rectangle(Rect::new(0., 0., 90., 50.)), Color(90, 90, 90, 255));
+        canvas.fill(Path::ellipse(Rect::new(40., 20., 12., 8.)).unwrap(), mark);
+        Arc::new(canvas)
+    };
+    let mut scene = Scene::new(200., 120.);
+    let node = scene.append(scene.root(), NodeKind::Canvas(marked(Color(255, 0, 0, 255))), Style::default());
+    let drawn_under = CanvasView { x: 20., y: 10., scale: 1. };
+    let panned = CanvasView { x: 40., y: 30., scale: 1. };
+    let mut cache = CanvasCache::default();
+    cache
+        .get_panned(node, &marked(Color(255, 0, 0, 255)), drawn_under, 200., 120., 1.5, false)
+        .unwrap();
+    cache
+        .get_panned(node, &marked(Color(255, 0, 0, 255)), panned, 200., 120., 1.5, false)
+        .unwrap();
+    let changed = marked(Color(0, 0, 255, 255));
+    let (raster, placement) = cache
+        .get_panned(node, &changed, panned, 200., 120., 1.5, false)
+        .unwrap();
+
+    let (_, _, part) = cache.take_patch(node).expect("the change is patched in, not drawn whole");
+    assert!(part.width() <= 30 && part.height() <= 30, "{} by {}", part.width(), part.height());
+    let raster = raster.pixels.unwrap();
+    let fresh = zgx_gpu::canvas::rasterize_viewed(&changed, panned, 200., 120., 1.5).unwrap();
+    let [x, y, w, h] = placement.rect.map(|v| (v * 1.5).round() as usize);
+    let (u, v) = (
+        (placement.uv[0] * raster.width() as f32).round() as usize,
+        (placement.uv[1] * raster.height() as f32).round() as usize,
+    );
+    let mut off = 0;
+    for row in 0..h {
+        for col in 0..w {
+            let shown = ((v + row) * raster.width() as usize + u + col) * 4;
+            let drawn = ((y + row) * 300 + x + col) * 4;
+            if (0..4).any(|c| raster.pixels()[shown + c].abs_diff(fresh.pixels()[drawn + c]) > 2) {
+                off += 1;
+            }
+        }
+    }
+    assert!(w * h > 0 && off < w * h / 100, "{off} of {} pixels differ", w * h);
+    let mark = (((30. + 24.) * 1.5) as usize - y + v) * raster.width() as usize + ((40. + 46.) * 1.5) as usize - x + u;
+    assert_eq!(raster.pixels()[mark * 4..mark * 4 + 3], [0, 0, 255]);
+}
+
+#[test]
+fn a_page_in_tiles_shows_a_small_change_at_once_and_keeps_the_tiles_it_misses() {
+    use zgx::scene::CanvasView;
+    use zgx_gpu::canvas::CanvasCache;
+    let page = |mark: Color| {
+        let mut canvas = Canvas::new();
+        canvas.fill(Path::rectangle(Rect::new(0., 0., 800., 1100.)), Color(255, 255, 255, 255));
+        for line in 0..50 {
+            canvas.fill(Path::rectangle(Rect::new(60., 40. + line as f32 * 20., 680., 10.)), Color(40, 40, 40, 255));
+        }
+        canvas.fill(Path::rectangle(Rect::new(300., 400., 30., 14.)), mark);
+        Arc::new(canvas)
+    };
+    let mut scene = Scene::new(1000., 700.);
+    let node = scene.append(scene.root(), NodeKind::Canvas(page(Color(255, 0, 0, 255))), Style::default());
+    let mut cache = CanvasCache::default();
+    let at = |y: f32| CanvasView { x: 0., y, scale: 1. };
+    let before = page(Color(255, 0, 0, 255));
+    cache.get_panned(node, &before, at(0.), 1000., 700., 1.5, false).unwrap();
+    cache.get_panned(node, &before, at(-200.), 1000., 700., 1.5, false).unwrap();
+    assert!(cache.tiled(node), "panned past its raster, it is drawn in tiles");
+    let mut shown = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut frame = 0;
+    while {
+        frame += 1;
+        shown.clear();
+        cache.get_tiles(node, &before, at(-200.), 1000., 700., 1.5, false, frame, &mut shown).unwrap()
+    } {
+        assert!(std::time::Instant::now() < deadline, "its tiles never landed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let after = page(Color(0, 0, 255, 255));
+    frame += 1;
+    shown.clear();
+    let awaiting = cache.get_tiles(node, &after, at(-200.), 1000., 700., 1.5, false, frame, &mut shown).unwrap();
+
+    assert!(!awaiting, "a small change shows at once, the tiles it misses standing");
+    let (x, y) = (310. * 1.5, (407. - 200.) * 1.5);
+    let (raster, placement) = shown
+        .iter()
+        .find(|(_, p)| {
+            let [px, py, pw, ph] = p.rect.map(|v| v * 1.5);
+            x >= px && x < px + pw && y >= py && y < py + ph
+        })
+        .expect("a tile shows where the change is");
+    let image = raster.pixels.as_ref().unwrap();
+    let (u, v) = (
+        placement.uv[0] * image.width() as f32 + x - placement.rect[0] * 1.5,
+        placement.uv[1] * image.height() as f32 + y - placement.rect[1] * 1.5,
+    );
+    let i = (v as usize * image.width() as usize + u as usize) * 4;
+    assert_eq!(image.pixels()[i..i + 3], [0, 0, 255]);
+}
+
 /// A board of screens, each an `each` item's part (clipped to its rounded
 /// box, a shadow, an ellipse and a curve in it), joined (`parts`) or drawn
 /// as one list of commands.
