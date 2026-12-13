@@ -3,18 +3,22 @@ struct Vertex { @location(0) rect:vec4<f32>, @location(1) uv:vec4<f32>, @locatio
 // Flat, they cost nothing per pixel (a software rasterizer interpolates every
 // smooth varying for every pixel it shades).
 struct Out { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32>, @location(1) @interpolate(flat) color:vec4<f32>, @location(2) point:vec2<f32>, @location(3) @interpolate(flat) fade:vec4<f32>, @location(4) @interpolate(flat) options:vec4<f32>, @location(5) @interpolate(flat) shape:vec4<f32>, @location(6) @interpolate(flat) border:vec4<f32>, @location(7) @interpolate(flat) mask:vec4<f32> }
-// How much a glyph mask's coverage firms below 2x (`FIRM_GLYPH`), as
-// DirectWrite's enhanced contrast has it, by how light the text is: a one-pixel
-// edge blends to a faint grey on a dark ground, thin beside the system's text,
-// where near-black text on white reads as it is. Worked out once a quad.
-fn firmness(options_y:f32, text:vec3<f32>)->f32 {
- if options_y<1.1||options_y>1.5 {return 0.;}
- return clamp(dot(text,vec3(.2126,.7152,.0722))*2.,0.,1.);
+// DirectWrite's alpha correction by ClearType gamma 1.0 to 2.2 in tenths, as
+// Windows Terminal's dwrite_helpers.cpp derives it (MIT, Copyright (c)
+// Microsoft Corporation).
+fn gamma_ratios(gamma:f32)->vec4<f32> {
+ var ratios=array<vec4<f32>,13>(vec4(0.,0.,0.,0.),vec4(.016730,-.081016,.224450,-.075395),vec4(.035275,-.176690,.435899,-.137537),vec4(.054727,-.283206,.635152,-.188336),vec4(.074481,-.397854,.823118,-.229597),vec4(.094033,-.518124,1.000400,-.262626),vec4(.112981,-.642008,1.167906,-.288828),vec4(.131022,-.767900,1.326241,-.309208),vec4(.148054,-.894595,1.475908,-.324668),vec4(.163979,-1.020988,1.617714,-.336013),vec4(.178693,-1.146478,1.752162,-.343944),vec4(.192299,-1.270162,1.879656,-.348963),vec4(.204696,-1.391837,2.000700,-.351473));
+ return ratios[u32(clamp(floor(gamma*10.+.5),10.,22.))-10u];
 }
-// Its curve: `a*(k+1)/(a*k+1)` to within 0.03 of coverage, the same on average,
-// with no division: a software rasterizer runs this for every glyph's every
-// pixel.
-fn firm(a:f32, k:f32)->f32 {return a+k*.67*a*(1.-a);}
+fn firmness(options_y:f32, text:vec3<f32>)->vec2<f32> {
+ if options_y<1.1||options_y>1.5 {return vec2(0.);}
+ let own=vec2(0.,.67*clamp(dot(text,vec3(.2126,.7152,.0722))*2.,0.,1.));
+ if viewport.w<=0. {return own;}
+ let g=gamma_ratios(viewport.w); let f=dot(text,vec3(.25,.5,.25));
+ let dark=clamp(4.*(.75-dot(text,vec3(.3,.59,.11))),0.,1.);
+ return vec2(g.x*f+g.y,g.z*f+g.w)*(1.-dark)+own*dark;
+}
+fn firm(a:f32, k:vec2<f32>)->f32 {return a+a*(1.-a)*(k.x*a+k.y);}
 // Group 1: one immutable buffer per viewport size, so layers never rewrite it.
 @group(1) @binding(0) var<uniform> viewport:vec4<f32>;
 @group(0) @binding(1) var atlas:texture_2d<f32>;
@@ -180,7 +184,7 @@ struct Both { @location(0) retained:vec4<f32>, @location(1) drawable:vec4<f32> }
 // this one where drawing is split (see `push_draw`). Same results as `shade`.
 // `texture`: 0 for a flat colour, 1 for straight-alpha samples (glyphs), 2
 // for premultiplied ones (icons, images), as `options.y`.
-struct Basic { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32>, @location(1) @interpolate(flat) color:vec4<f32>, @location(2) @interpolate(flat) texture:f32, @location(3) @interpolate(flat) firmness:f32 }
+struct Basic { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32>, @location(1) @interpolate(flat) color:vec4<f32>, @location(2) @interpolate(flat) texture:f32, @location(3) @interpolate(flat) firmness:vec2<f32> }
 @vertex fn vs_basic(@location(0) rect:vec4<f32>,@location(1) uv:vec4<f32>,@location(2) color:vec4<f32>,@location(4) options:vec4<f32>,@builtin(vertex_index) i:u32)->Basic {
  let corner=vec2(f32(i&1u),f32(i>>1u));
  let p=rect.xy+corner*rect.zw;

@@ -25,6 +25,7 @@ pub(crate) fn sync() {
 }
 
 fn read() -> u8 {
+    zgx_gpu::set_text_gamma(system_gamma());
     let order = std::env::var("ZGX_LCD_TEXT")
         .ok()
         .and_then(|value| parse(&value))
@@ -97,6 +98,23 @@ fn system() -> Option<LcdOrder> {
 
 #[cfg(not(windows))]
 fn system() -> Option<LcdOrder> {
+    None
+}
+
+#[cfg(windows)]
+fn system_gamma() -> Option<f32> {
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory,
+    };
+    // SAFETY: plain COM calls on objects this owns.
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+        Some(factory.CreateRenderingParams().ok()?.GetGamma())
+    }
+}
+
+#[cfg(not(windows))]
+fn system_gamma() -> Option<f32> {
     None
 }
 

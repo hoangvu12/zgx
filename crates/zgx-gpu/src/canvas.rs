@@ -2322,14 +2322,11 @@ fn blend_glyphs(
     zoom: f32,
     mask: Option<&sk::Mask>,
 ) {
-    // A mask's coverage firmed below 2x by how light the text is, as
-    // `draw.wgsl`'s `firm` does.
     let (r, g, b) = (label.color.0, label.color.1, label.color.2);
-    let light = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.;
     let firmness = if zoom < crate::SHARP_TEXT_BELOW {
-        (light * 2.).clamp(0., 1.)
+        crate::text_gamma::firmness(label.color, crate::text_gamma::text_gamma())
     } else {
-        0.
+        Default::default()
     };
     let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
     let pixels = pixmap.pixels_mut();
@@ -2350,7 +2347,7 @@ fn blend_glyphs(
                 let (ink, coverage) = match image.content {
                     cosmic_text::SwashContent::Mask => {
                         let a = f32::from(image.data[i]) / 255.;
-                        ((r, g, b), a + firmness * 0.67 * a * (1. - a))
+                        ((r, g, b), crate::text_gamma::firm(a, firmness))
                     }
                     cosmic_text::SwashContent::Color => (
                         (

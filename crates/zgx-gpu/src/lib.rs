@@ -91,6 +91,8 @@ mod shelves;
 pub use planes::plane_size;
 pub mod present_log;
 mod surface;
+mod text_gamma;
+pub use text_gamma::set_text_gamma;
 #[cfg(target_os = "macos")]
 mod trial_energy;
 mod upload;
@@ -5376,6 +5378,7 @@ pub struct GpuRenderer {
     /// The subpixel order text is drawn for where it can be
     /// (`set_lcd_text`, `lcd_now`), none for plain coverage everywhere.
     lcd: Option<LcdOrder>,
+    drawn_text_gamma: Option<f32>,
     /// Consecutive presented frames whose damage covered the window.
     whole_frames: u32,
     /// The scene flush the retained target was last rendered from.
@@ -6234,6 +6237,7 @@ impl GpuRenderer {
             #[cfg(target_os = "macos")]
             smoothing_epoch: text::font_smoothing_epoch(),
             lcd: None,
+            drawn_text_gamma: text_gamma::text_gamma(),
             whole_frames: 0,
             rendered_serial: None,
             copies: Vec::new(),
@@ -6934,8 +6938,8 @@ impl GpuRenderer {
         // (Presenting in a single pass too, as a window on Windows does: a
         // frame with LCD glyphs is drawn into the target and presented after,
         // never deferred to a pass writing two targets.)
-        self.lcd.filter(|_| {
-            !self.in_layer && self.scale < SHARP_TEXT_BELOW && self.background.3 == 255        })
+        self.lcd
+            .filter(|_| !self.in_layer && self.scale < SHARP_TEXT_BELOW && self.background.3 == 255)
     }
     /// The colour the target clears to where nothing is drawn.
     pub fn set_background(&mut self, color: Color) {
@@ -7199,6 +7203,14 @@ impl GpuRenderer {
                 self.layers.clear();
                 self.fresh = true;
             }
+        }
+        let gamma = text_gamma::text_gamma();
+        if gamma != self.drawn_text_gamma {
+            self.drawn_text_gamma = gamma;
+            self.viewports.clear();
+            self.flush_pending();
+            self.layers.clear();
+            self.fresh = true;
         }
         let presented = std::mem::take(&mut self.present_stats);
         if compile::declared() + zgx::decoration::layer_shaders_declared() != self.fills_declared {
@@ -8714,7 +8726,12 @@ impl GpuRenderer {
         self.viewport_bind = self.viewports.get(&key).map(|(_, bind)| bind.clone());
         #[cfg(any(target_os = "macos", d3d11))]
         {
-            self.viewport_values = [width, height, self.scale, 0.];
+            self.viewport_values = [
+                width,
+                height,
+                self.scale,
+                self.drawn_text_gamma.unwrap_or(0.),
+            ];
         }
     }
     /// The `viewports` key of a target `width` × `height` points, its
@@ -8730,8 +8747,12 @@ impl GpuRenderer {
                 &self.device,
                 self.unified,
                 "viewport",
-                // Logical size, and device pixels per logical pixel.
-                bytemuck::cast_slice(&[width, height, self.scale, 0.]),
+                bytemuck::cast_slice(&[
+                    width,
+                    height,
+                    self.scale,
+                    self.drawn_text_gamma.unwrap_or(0.),
+                ]),
                 wgpu::BufferUsages::UNIFORM,
             );
             let bind = self.viewport_group(&buffer, self.no_regions.as_entire_binding());
@@ -13222,7 +13243,12 @@ impl GpuRenderer {
                 let surface = device.surface(size.0, size.1, true)?;
                 state.layers.insert(band.texture.clone(), surface);
             }
-            let viewport = [band.viewport.width, band.viewport.height, self.scale, 0.];
+            let viewport = [
+                band.viewport.width,
+                band.viewport.height,
+                self.scale,
+                self.drawn_text_gamma.unwrap_or(0.),
+            ];
             state.set_frame(viewport, bytemuck::cast_slice(clips))?;
             let state = self.d3d11.as_ref().expect("checked by the caller");
             let target = &state.layers[&band.texture];
@@ -21804,15 +21830,13 @@ pub fn glyph_image(
     text::glyph_image(swash, fonts, key)
 }
 /// A mask glyph's coverage `a` as `draw.wgsl` draws it in `color` at
-/// `scale`: firmed where `firms_glyphs` says (`firm`, `firmness`).
+/// `scale`: firmed where `firms_glyphs` says (`text_gamma::firm`).
 #[doc(hidden)]
 pub fn glyph_coverage(a: f32, color: Color, scale: f32) -> f32 {
     if !firms_glyphs(scale) {
         return a;
     }
-    let luma = (0.2126 * color.0 as f32 + 0.7152 * color.1 as f32 + 0.0722 * color.2 as f32) / 255.;
-    let k = (luma * 2.).clamp(0., 1.);
-    a + k * 0.67 * a * (1. - a)
+    text_gamma::firm(a, text_gamma::firmness(color, text_gamma::text_gamma()))
 }
 
 pub mod assets;

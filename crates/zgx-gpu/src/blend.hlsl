@@ -44,7 +44,7 @@ struct Basic {
     float2 uv : LOC0;
     nointerpolation float4 color : LOC1;
     nointerpolation float texture_ : LOC2;
-    nointerpolation float firmness : LOC3;
+    nointerpolation float2 firmness : LOC3;
 };
 
 cbuffer viewport : register(b0) { float4 viewport; }
@@ -93,7 +93,7 @@ struct VertexOutput_vs_basic {
     float2 uv_4 : LOC0;
     nointerpolation float4 color_5 : LOC1;
     nointerpolation float texture_ : LOC2;
-    nointerpolation float firmness_1 : LOC3;
+    nointerpolation float2 firmness_1 : LOC3;
     float4 position_6 : SV_Position;
 };
 
@@ -101,7 +101,7 @@ struct FragmentInput_fs_basic {
     float2 uv_5 : LOC0;
     nointerpolation float4 color_6 : LOC1;
     nointerpolation float texture_1 : LOC2;
-    nointerpolation float firmness_2 : LOC3;
+    nointerpolation float2 firmness_2 : LOC3;
     float4 position_7 : SV_Position;
 };
 
@@ -109,7 +109,7 @@ struct FragmentInput_fs_basic_both {
     float2 uv_6 : LOC0;
     nointerpolation float4 color_7 : LOC1;
     nointerpolation float texture_2 : LOC2;
-    nointerpolation float firmness_3 : LOC3;
+    nointerpolation float2 firmness_3 : LOC3;
     float4 position_8 : SV_Position;
 };
 
@@ -125,7 +125,25 @@ struct FragmentInput_zgx_blended {
     float4 position_9 : SV_Position;
 };
 
-float firmness(float options_y, float3 text)
+typedef float4 ret_Constructarray13_float4_[13];
+ret_Constructarray13_float4_ Constructarray13_float4_(float4 arg0, float4 arg1, float4 arg2, float4 arg3, float4 arg4, float4 arg5, float4 arg6, float4 arg7, float4 arg8, float4 arg9, float4 arg10, float4 arg11, float4 arg12) {
+    float4 ret[13] = { arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12 };
+    return ret;
+}
+
+uint naga_f2u32(float value) {
+    return uint(clamp(value, 0.0, 4294967000.0));
+}
+
+float4 gamma_ratios(float gamma)
+{
+    float4 ratios[13] = Constructarray13_float4_(float4(0.0, 0.0, 0.0, 0.0), float4(0.01673, -0.081016, 0.22445, -0.075395), float4(0.035275, -0.17669, 0.435899, -0.137537), float4(0.054727, -0.283206, 0.635152, -0.188336), float4(0.074481, -0.397854, 0.823118, -0.229597), float4(0.094033, -0.518124, 1.0004, -0.262626), float4(0.112981, -0.642008, 1.167906, -0.288828), float4(0.131022, -0.7679, 1.326241, -0.309208), float4(0.148054, -0.894595, 1.475908, -0.324668), float4(0.163979, -1.020988, 1.617714, -0.336013), float4(0.178693, -1.146478, 1.752162, -0.343944), float4(0.192299, -1.270162, 1.879656, -0.348963), float4(0.204696, -1.391837, 2.0007, -0.351473));
+
+    float4 _e80 = ratios[min(uint((naga_f2u32(clamp(floor(((gamma * 10.0) + 0.5)), 10.0, 22.0)) - 10u)), 12u)];
+    return _e80;
+}
+
+float2 firmness(float options_y, float3 text)
 {
     bool local = (bool)0;
 
@@ -136,14 +154,23 @@ float firmness(float options_y, float3 text)
     }
     bool _e10 = local;
     if (_e10) {
-        return 0.0;
+        return (0.0).xx;
     }
-    return clamp((dot(text, float3(0.2126, 0.7152, 0.0722)) * 2.0), 0.0, 1.0);
+    float2 own = float2(0.0, (0.67 * clamp((dot(text, float3(0.2126, 0.7152, 0.0722)) * 2.0), 0.0, 1.0)));
+    float _e29 = viewport.w;
+    if ((_e29 <= 0.0)) {
+        return own;
+    }
+    float _e34 = viewport.w;
+    const float4 _e35 = gamma_ratios(_e34);
+    float f_1 = dot(text, float3(0.25, 0.5, 0.25));
+    float dark = clamp((4.0 * (0.75 - dot(text, float3(0.3, 0.59, 0.11)))), 0.0, 1.0);
+    return ((float2(((_e35.x * f_1) + _e35.y), ((_e35.z * f_1) + _e35.w)) * (1.0 - dark)) + (own * dark));
 }
 
-float firm(float a, float k)
+float firm(float a, float2 k)
 {
-    return (a + (((k * 0.67) * a) * (1.0 - a)));
+    return (a + ((a * (1.0 - a)) * ((k.x * a) + k.y)));
 }
 
 float rounded(float4 b, float4 r, float feather, float2 p)
@@ -162,10 +189,6 @@ float rounded(float4 b, float4 r, float feather, float2 p)
     }
     float _e60 = viewport.z;
     return clamp((0.5 - (sdf * _e60)), 0.0, 1.0);
-}
-
-uint naga_f2u32(float value) {
-    return uint(clamp(value, 0.0, 4294967000.0));
 }
 
 Region ConstructRegion(float4 arg0, float4 arg1, float4 arg2, float4 arg3, float4 arg4, float4 arg5, float4 arg6, float4 arg7, float4 arg8, float4 arg9) {
@@ -423,7 +446,7 @@ float4 shade_texel(Out input_1, float4 given, bool has_texel)
             float _e438 = tex.w;
             float _e441 = v_5.options.y;
             float4 _e442 = color_1;
-            const float _e444 = firmness(_e441, _e442.xyz);
+            const float2 _e444 = firmness(_e441, _e442.xyz);
             const float _e445 = firm(_e438, _e444);
             color_1 = float4((_e430.xyz * _e432.xyz), (_e436 * _e445));
         }
@@ -437,11 +460,11 @@ float4 shade_texel(Out input_1, float4 given, bool has_texel)
         float2 _e467 = v_5.point_;
         float2 distance_1 = min((_e454 - _e456.xy), ((_e460.xy + _e463.zw) - _e467));
         float _e475 = v_5.options.x;
-        float f_1 = clamp((min(distance_1.x, distance_1.y) / _e475), 0.0, 1.0);
+        float f_2 = clamp((min(distance_1.x, distance_1.y) / _e475), 0.0, 1.0);
         float _e481 = color_1.w;
-        color_1.w = (_e481 * f_1);
+        color_1.w = (_e481 * f_2);
         float _e483 = scale;
-        scale = (_e483 * f_1);
+        scale = (_e483 * f_2);
     }
     float _e487 = v_5.mask.x;
     if ((_e487 > 0.5)) {
@@ -729,7 +752,7 @@ VertexOutput_vs_basic vs_basic(float4 rect : LOC0, float4 uv : LOC1, float4 colo
     o_1.uv = (uv.xy + (corner_2 * uv.zw));
     o_1.color = color;
     o_1.texture_ = options.y;
-    const float _e50 = firmness(options.y, color.xyz);
+    const float2 _e50 = firmness(options.y, color.xyz);
     o_1.firmness = _e50;
     Basic _e51 = o_1;
     const Basic basic_1 = _e51;
